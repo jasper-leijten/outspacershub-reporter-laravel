@@ -1,10 +1,12 @@
 <?php
 
+use Composer\InstalledVersions;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\ServiceProvider;
 use Outspacers\HubReporter\Http\VerifySignature;
+use Outspacers\HubReporter\ReportBuilder;
 
 it('answers a signed request with a protocol-1 report', function () {
     $response = $this->get(REPORT, signed(REPORT));
@@ -13,7 +15,7 @@ it('answers a signed request with a protocol-1 report', function () {
     expect($response->headers->get('Cache-Control'))->toContain('no-store');
     $report = $response->json();
     expect($report['protocol'])->toBe(1)
-        ->and($report['reporter'])->toBe(['name' => 'outspacers/hub-reporter-laravel', 'version' => '1.0.0'])
+        ->and($report['reporter'])->toBe(['name' => 'outspacers/hub-reporter', 'version' => ReportBuilder::reporterVersion(InstalledVersions::getPrettyVersion('outspacers/hub-reporter'))])
         ->and($report['platform'])->toBe('laravel')
         ->and($report['environment'])->toBe(app()->environment())
         ->and(array_keys($report['versions']))->toBe(['php', 'laravel'])

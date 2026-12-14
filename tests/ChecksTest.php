@@ -1,8 +1,10 @@
 <?php
 
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Queue\RedisQueue;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Outspacers\HubReporter\CheckResult;
@@ -222,6 +224,43 @@ it('leaves failed jobs out for a failer that can only list them all', function (
         ->and($result->metrics)->toBe(['waiting_jobs' => 1, 'oldest_waiting_seconds' => 960]);
 });
 
+it('reads a redis queue through its public pending-job methods', function () {
+    $this->freezeTime();
+    config([
+        'queue.default' => 'redis',
+        'queue.connections.redis' => ['driver' => 'redis', 'connection' => 'default', 'queue' => 'default'],
+        'queue.failed' => ['driver' => 'null'],
+    ]);
+    $redis = Mockery::mock(RedisQueue::class);
+    $redis->shouldReceive('pendingSize')->once()->andReturn(3);
+    $redis->shouldReceive('creationTimeOfOldestPendingJob')->once()->andReturn(now()->subMinutes(20)->getTimestamp());
+    $redis->shouldNotReceive('getConnection');
+    Queue::shouldReceive('connection')->with('redis')->andReturn($redis);
+
+    $result = (new QueueCheck)->run();
+
+    expect($result->status)->toBe(CheckResult::WARNING)
+        ->and($result->summary)->toBe('No failed jobs in 24 h, oldest waiting job 20 min')
+        ->and($result->metrics)->toBe(['failed_jobs_24h' => 0, 'waiting_jobs' => 3, 'oldest_waiting_seconds' => 1200]);
+});
+
+it('reports an empty redis queue without asking for its oldest job', function () {
+    config([
+        'queue.default' => 'redis',
+        'queue.connections.redis' => ['driver' => 'redis', 'connection' => 'default', 'queue' => 'default'],
+        'queue.failed' => ['driver' => 'null'],
+    ]);
+    $redis = Mockery::mock(RedisQueue::class);
+    $redis->shouldReceive('pendingSize')->once()->andReturn(0);
+    $redis->shouldNotReceive('creationTimeOfOldestPendingJob');
+    Queue::shouldReceive('connection')->with('redis')->andReturn($redis);
+
+    $result = (new QueueCheck)->run();
+
+    expect($result->status)->toBe(CheckResult::OK)
+        ->and($result->summary)->toBe('No failed jobs in 24 h, no jobs waiting');
+});
+
 it('skips the queue check when nothing can be measured', function () {
     config([
         'queue.default' => 'sqs',
@@ -341,17 +380,81 @@ it('lists the backups at most every 10 minutes', function () {
     }
 });
 
+it('does not keep a listing without backups, so a new backup shows on the next report', function () {
+    $this->freezeTime();
+    $root = spatieBackups();
+
+    try {
+        expect((new BackupCheck)->run()->summary)->toBe('No backup found')
+            ->and(Cache::has(BackupCheck::CACHE_KEY))->toBeFalse();
+
+        touch("{$root}/site/".now()->subHours(1)->format('Y-m-d-H-i-s').'.zip');
+        expect((new BackupCheck)->run()->summary)->toBe('Newest backup 1 h old');
+    } finally {
+        removeBackups($root);
+    }
+});
+
+it('says no backup found on a reachable empty disk with spatie\'s default health checks', function () {
+    $root = spatieBackups([
+        Spatie\Backup\Tasks\Monitor\HealthChecks\MaximumAgeInDays::class => 1,
+        Spatie\Backup\Tasks\Monitor\HealthChecks\MaximumStorageInMegabytes::class => 5000,
+    ]);
+
+    try {
+        $result = (new BackupCheck)->run();
+    } finally {
+        removeBackups($root);
+    }
+
+    expect($result->status)->toBe(CheckResult::FAILED)
+        ->and($result->summary)->toBe('No backup found');
+});
+
+it('says the backup disk may be unreachable, and does not keep that', function () {
+    app()->register(Spatie\Backup\BackupServiceProvider::class);
+    config(['backup.monitor_backups' => [['name' => 'site', 'disks' => ['not_configured'], 'health_checks' => []]]]);
+
+    $result = (new BackupCheck)->run();
+
+    expect($result->status)->toBe(CheckResult::FAILED)
+        ->and($result->summary)->toBe('Backup disk not reachable')
+        ->and(Cache::has(BackupCheck::CACHE_KEY))->toBeFalse();
+});
+
 it('lists the backups directly when the cache fails', function () {
     $this->freezeTime();
     $root = spatieBackups();
     touch("{$root}/site/".now()->subHours(2)->format('Y-m-d-H-i-s').'.zip');
-    Cache::shouldReceive('remember')->andThrow(new RuntimeException('redis down'));
+    Cache::shouldReceive('get')->andThrow(new RuntimeException('redis down'));
 
     try {
         expect((new BackupCheck)->run()->summary)->toBe('Newest backup 2 h old');
     } finally {
         removeBackups($root);
     }
+});
+
+it('lets a listing error through instead of listing a second time', function () {
+    $listings = 0;
+    $check = new class($listings) extends BackupCheck
+    {
+        public function __construct(private int &$listings)
+        {
+            parent::__construct(installed: true);
+        }
+
+        protected function inspect(): ?array
+        {
+            $this->listings++;
+
+            throw new RuntimeException('listing failed');
+        }
+    };
+    config(['backup.monitor_backups' => [['name' => 'site', 'disks' => ['backups'], 'health_checks' => []]]]);
+
+    expect(fn () => $check->run())->toThrow(RuntimeException::class, 'listing failed')
+        ->and($listings)->toBe(1);
 });
 
 it('reports disk space against the 10% and 5% thresholds', function () {

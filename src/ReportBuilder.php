@@ -16,7 +16,11 @@ use Throwable;
  */
 class ReportBuilder
 {
-    public const REPORTER = ['name' => 'outspacers/hub-reporter-laravel', 'version' => '1.0.0'];
+    /** The protocol's `reporter.name`: the Composer package name. */
+    public const REPORTER_NAME = 'outspacers/hub-reporter';
+
+    /** Sent when Composer can't tell the installed version; keep it in step with the release tag. */
+    public const REPORTER_VERSION = '1.0.0';
 
     public const LIMITS = ['checks' => 30, 'metrics' => 10, 'versions' => 15, 'packages' => 5000, 'summary' => 200, 'label' => 80, 'key' => 40, 'version' => 64, 'environment' => 32];
 
@@ -37,13 +41,31 @@ class ReportBuilder
         $this->clock = $clock ?? fn (): float => hrtime(true) / 1e9;
     }
 
+    /** Composer's version of this package ("v1.0.0", "dev-main"), or null when it can't tell. */
+    private static function installedVersion(): ?string
+    {
+        try {
+            return InstalledVersions::isInstalled(self::REPORTER_NAME) ? InstalledVersions::getPrettyVersion(self::REPORTER_NAME) : null;
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
+    /** The version as reported: without a tag's leading "v", the constant when unknown, at most 32 characters. */
+    public static function reporterVersion(?string $installed): string
+    {
+        $version = preg_replace('/^v(?=\d)/', '', (string) $installed);
+
+        return $version === '' ? self::REPORTER_VERSION : Text::clamp($version, 32, ellipsis: false);
+    }
+
     public function build(bool $withPackages): array
     {
         $statamic = InstalledVersions::isInstalled('statamic/cms');
 
         $report = [
             'protocol' => 1,
-            'reporter' => self::REPORTER,
+            'reporter' => ['name' => self::REPORTER_NAME, 'version' => self::reporterVersion(self::installedVersion())],
             'platform' => $statamic ? 'statamic' : 'laravel',
             'environment' => Text::clamp((string) app()->environment(), self::LIMITS['environment'], ellipsis: false),
             'versions' => $this->versions($statamic),

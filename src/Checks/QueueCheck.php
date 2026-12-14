@@ -127,16 +127,24 @@ class QueueCheck implements Check
             return null;
         }
 
-        // Jobs are pushed to the tail and popped from the head, so the head is the oldest.
-        $key = (fn () => method_exists($this, 'getQueueRedisKey') ? $this->getQueueRedisKey(null) : $this->getQueue(null))->call($queue);
-        $redis = $queue->getConnection();
-        $count = (int) $redis->llen($key);
-        if ($count === 0) {
-            return [0, null];
+        // Laravel's public methods where it has them; otherwise the same reads through its protected
+        // key helper. Jobs are pushed to the tail and popped from the head, so the head is the oldest.
+        if (method_exists($queue, 'pendingSize') && method_exists($queue, 'creationTimeOfOldestPendingJob')) {
+            $count = (int) $queue->pendingSize();
+            if ($count === 0) {
+                return [0, null];
+            }
+            $createdAt = $queue->creationTimeOfOldestPendingJob();
+        } else {
+            $key = (fn () => method_exists($this, 'getQueueRedisKey') ? $this->getQueueRedisKey(null) : $this->getQueue(null))->call($queue);
+            $redis = $queue->getConnection();
+            $count = (int) $redis->llen($key);
+            if ($count === 0) {
+                return [0, null];
+            }
+            $payload = json_decode((string) $redis->lindex($key, 0), true);
+            $createdAt = is_array($payload) ? ($payload['createdAt'] ?? null) : null;
         }
-
-        $payload = json_decode((string) $redis->lindex($key, 0), true);
-        $createdAt = is_array($payload) ? ($payload['createdAt'] ?? null) : null;
 
         return [$count, is_int($createdAt) ? max(0, now()->getTimestamp() - $createdAt) : null];
     }

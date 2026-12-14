@@ -1,0 +1,14 @@
+{
+    "_readme": ["A fixture lock file for the reporter's tests."],
+    "content-hash": "0123456789abcdef0123456789abcdef",
+    "packages": [
+        { "name": "laravel/framework", "version": "v13.1.0", "type": "library" },
+        { "name": "guzzlehttp/guzzle", "version": "7.9.2", "type": "library" },
+        { "name": "statamic/cms", "version": "v6.0.3", "type": "library" }
+    ],
+    "packages-dev": [
+        { "name": "pestphp/pest", "version": "v4.0.0", "type": "library" }
+    ],
+    "aliases": [],
+    "minimum-stability": "stable"
+}

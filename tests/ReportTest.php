@@ -20,11 +20,21 @@ it('answers a protocol-1 report for a Laravel app', function () {
     expect($response->headers->get('Cache-Control'))->toContain('no-store');
     $report = $response->json();
     expect($report['protocol'])->toBe(1)
-        ->and($report['reporter'])->toBe(['name' => 'outspacers/hub-reporter-laravel', 'version' => '1.0.0'])
+        ->and($report['reporter'])->toBe(['name' => 'outspacers/hub-reporter', 'version' => ReportBuilder::reporterVersion(InstalledVersions::getPrettyVersion('outspacers/hub-reporter'))])
         ->and($report['platform'])->toBe('laravel')
         ->and($report['environment'])->toBe(app()->environment())
         ->and($report['versions'])->toBe(['php' => PHP_VERSION, 'laravel' => app()->version()])
         ->and(array_column($report['checks'], 'key'))->toBe(['database', 'scheduler', 'disk', 'debug_mode']);
+});
+
+it('names the reporter after its Composer package, with the installed version', function () {
+    expect(ReportBuilder::REPORTER_NAME)->toBe('outspacers/hub-reporter')
+        ->and(ReportBuilder::reporterVersion('v1.2.3'))->toBe('1.2.3')
+        ->and(ReportBuilder::reporterVersion('1.0.0'))->toBe('1.0.0')
+        ->and(ReportBuilder::reporterVersion('dev-main'))->toBe('dev-main')
+        ->and(ReportBuilder::reporterVersion(null))->toBe(ReportBuilder::REPORTER_VERSION)
+        ->and(ReportBuilder::reporterVersion(''))->toBe(ReportBuilder::REPORTER_VERSION)
+        ->and(strlen(ReportBuilder::reporterVersion('dev-'.str_repeat('x', 60))))->toBe(32);
 });
 
 it('never puts the app key or the database password in the report', function () {

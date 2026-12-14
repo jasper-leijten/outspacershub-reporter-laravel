@@ -24,6 +24,8 @@ OUTSPACERSHUB_SECRET=...
 
 If the app caches its config (`php artisan config:cache`, common on deploy), run `config:cache` again
 after adding it; until then the cached config has no secret. Without it the report route answers 404.
+If it caches its routes (`php artisan route:cache`), run `route:cache` again after installing the
+package (or changing its `path`), so the cached routes include the report route.
 The route registers itself, outside the `web` middleware
 group, so it has no session, cookies or CSRF.
 
@@ -47,8 +49,9 @@ configured `path`, e.g. `/shop/outspacershub/report`.
   until the next run, and `failed` only when 15 min pass without one.
 - **A shared, persistent cache store.** The nonces (replay protection) and the scheduler heartbeat live
   in the default cache store. With the `array` driver neither survives the request: replays are not
-  caught and the scheduler reports "has not run" once 15 min have passed without a heartbeat. Use `file`, `database`, `redis` or similar,
-  shared by the web server and the scheduler.
+  caught, and the `scheduler` check never gets past `warning` "No scheduler heartbeat yet" (it never
+  turns `failed`, so a scheduler that stopped goes unnoticed). Use `file`, `database`, `redis` or
+  similar, shared by the web server and the scheduler.
 
 ## Checks
 
@@ -56,7 +59,7 @@ configured `path`, e.g. `/shop/outspacershub/report`.
 |---|---|---|---|
 | `database` | `select 1` on the default connection, with its latency | | no answer |
 | `scheduler` | age of the scheduler heartbeat | after 5 min, or no heartbeat seen yet | after 15 min, or no heartbeat for 15 min |
-| `queue` | failed jobs in the last 24 h and the oldest waiting job; skipped for `sync` | any failed job in 24 h, or a waiting job older than 15 min | a waiting job older than 60 min |
+| `queue` | failed jobs in the last 24 h and the oldest waiting job; skipped when jobs run in the request (`sync`, `null`, `deferred`, `background`) | any failed job in 24 h, or a waiting job older than 15 min | a waiting job older than 60 min |
 | `backup` | newest backup of [spatie/laravel-backup](https://github.com/spatie/laravel-backup) on each monitored disk, and spatie's own health checks; skipped without spatie | older than 26 h, or a spatie health check fails | older than 50 h, or no backup |
 | `disk` | free space on the disk holding `storage/` | under 10% | under 5% |
 | `debug_mode` | `APP_DEBUG` in production | | on |
@@ -75,7 +78,9 @@ e.g. `'options' => [PDO::ATTR_TIMEOUT => 3]` in `config/database.php`. A check t
 `failed` with "Check threw an error", never the exception's text; the other checks still run.
 
 The backup check lists the backup disks at most every 10 minutes (cached); the age is always
-computed against now.
+computed against now. A listing without backups is not cached. spatie's listing hides a disk that
+can't be reached, so the check asks each disk whether it answers and reports `failed` "Backup disk
+not reachable" or "No backup found".
 
 ### Your own checks
 
@@ -102,7 +107,9 @@ HubReporter::check('scan_import', function () {
 - `CheckResult::ok|warning|failed($summary, $metrics = [], $label = null, $measuredAt = null)`.
   Summaries are cut to 200 characters and labels to 80; up to 10 numeric metrics are kept. Write
   summaries that describe, never ones that echo configuration.
-- `HubReporter::version('app', '2.3.1')` adds a version to the report (15 at most).
+- `HubReporter::version('app', '2.3.1')` adds a version to the report. The report holds 15 at most,
+  and `php`, `laravel` and (on Statamic) `statamic` count toward them; those three always come from the
+  app itself, so registering one of their keys has no effect.
 
 ## Security model
 

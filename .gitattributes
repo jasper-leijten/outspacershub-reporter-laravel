@@ -1,0 +1,5 @@
+# Left out of the archive Composer installs from a tag (composer install --prefer-dist).
+/tests export-ignore
+/phpunit.xml export-ignore
+/.gitignore export-ignore
+/.gitattributes export-ignore

@@ -31,18 +31,15 @@ class BackupCheck implements Check
             return null;
         }
 
-        // Listing a remote backup disk is slow, so the listing is kept 10 minutes; the age is still
-        // computed against now. A failing cache store falls back to listing directly.
-        try {
-            $state = Cache::remember(self::CACHE_KEY, self::CACHE_SECONDS, fn () => $this->inspect());
-        } catch (Throwable) {
-            $state = $this->inspect();
-        }
+        $state = $this->state();
         if ($state === null) {
             return null;
         }
         if ($state['stalest'] === null) {
-            return CheckResult::failed('No backup found');
+            // spatie swallows listing errors, so an unreachable disk also lists no backups. Its
+            // health status can't tell the two apart (MaximumAgeInDays fails on an empty disk too),
+            // so whether each disk answered is recorded separately.
+            return CheckResult::failed($state['reachable'] ? 'No backup found' : 'Backup disk not reachable');
         }
 
         $stalest = Carbon::createFromTimestamp($state['stalest']);
@@ -65,10 +62,41 @@ class BackupCheck implements Check
     }
 
     /**
-     * @return array{stalest: ?int, healthy: bool}|null the oldest of the destinations' newest backups
+     * Listing a remote backup disk is slow, so a listing with backups is kept 10 minutes; the age is
+     * still computed against now. One without (none made yet, or a disk that did not answer) is not
+     * kept, so the next report looks again. Only a failing cache store falls back to listing
+     * directly; an error from the listing itself goes through (the report shows the check failed).
+     *
+     * @return array{stalest: ?int, healthy: bool, reachable: bool}|null
+     */
+    private function state(): ?array
+    {
+        try {
+            $cached = Cache::get(self::CACHE_KEY);
+        } catch (Throwable) {
+            return $this->inspect();
+        }
+        if (is_array($cached)) {
+            return $cached;
+        }
+
+        $state = $this->inspect();
+        if ($state !== null && $state['stalest'] !== null) {
+            try {
+                Cache::put(self::CACHE_KEY, $state, self::CACHE_SECONDS);
+            } catch (Throwable) {
+                // Not kept: the next report lists again.
+            }
+        }
+
+        return $state;
+    }
+
+    /**
+     * @return array{stalest: ?int, healthy: bool, reachable: bool}|null the oldest of the destinations' newest backups
      *                                                  (null when one has none), and spatie's health; null without monitored backups
      */
-    private function inspect(): ?array
+    protected function inspect(): ?array
     {
         // v9 and later take a typed config object, v8 the plain config array.
         $monitored = class_exists(SpatieConfig::class)
@@ -80,10 +108,12 @@ class BackupCheck implements Check
         }
 
         $healthy = true;
+        $reachable = true;
         $missing = false;
         $stalest = null;
         foreach ($statuses as $status) {
             $healthy = $status->isHealthy() && $healthy;
+            $reachable = $status->backupDestination()->isReachable() && $reachable;
             $newest = $status->backupDestination()->newestBackup();
             if ($newest === null) {
                 $missing = true;
@@ -94,6 +124,6 @@ class BackupCheck implements Check
             $stalest = $stalest === null ? $time : min($stalest, $time);
         }
 
-        return ['stalest' => $missing ? null : $stalest, 'healthy' => $healthy];
+        return ['stalest' => $missing ? null : $stalest, 'healthy' => $healthy, 'reachable' => $reachable];
     }
 }
