@@ -1,0 +1,52 @@
+[
+  {
+    "name": "report-default",
+    "secret": "ohr_test-secret-0123456789abcdef",
+    "method": "GET",
+    "path": "/outspacershub/report",
+    "timestamp": "1797240000",
+    "nonce": "0123456789abcdef0123456789abcdef",
+    "body": "",
+    "signature": "3715fec99cc52ed4696558ca02dda84424cd32e6a496e7ccac0d1e6a72fc940f"
+  },
+  {
+    "name": "report-packages",
+    "secret": "ohr_test-secret-0123456789abcdef",
+    "method": "GET",
+    "path": "/outspacershub/report?packages=1",
+    "timestamp": "1797240000",
+    "nonce": "0123456789abcdef0123456789abcdef",
+    "body": "",
+    "signature": "9ced2c0e06c3d030e66a4cfecebef31cc4ba83d0d6c2e2ef6954847895de7e76"
+  },
+  {
+    "name": "report-nextjs",
+    "secret": "ohr_test-secret-0123456789abcdef",
+    "method": "GET",
+    "path": "/api/outspacershub/report",
+    "timestamp": "1797240000",
+    "nonce": "0123456789abcdef0123456789abcdef",
+    "body": "",
+    "signature": "e7989a33e1a0351622ccca4d193a64b1a02921d03e5922930fb125e7fc548076"
+  },
+  {
+    "name": "post-unicode",
+    "secret": "ohr_test-secret-0123456789abcdef",
+    "method": "POST",
+    "path": "/outspacershub/report",
+    "timestamp": "1797240000",
+    "nonce": "0123456789abcdef0123456789abcdef",
+    "body": "{\"unicode\":\"café ✓\"}",
+    "signature": "1ed78ce3b36b65bcccbc729f133601fabc6b9c97e1bc4e5417f139d39981adf6"
+  },
+  {
+    "name": "method-lowercase",
+    "secret": "ohr_test-secret-0123456789abcdef",
+    "method": "get",
+    "path": "/outspacershub/report",
+    "timestamp": "1797240000",
+    "nonce": "0123456789abcdef0123456789abcdef",
+    "body": "",
+    "signature": "3715fec99cc52ed4696558ca02dda84424cd32e6a496e7ccac0d1e6a72fc940f"
+  }
+]
