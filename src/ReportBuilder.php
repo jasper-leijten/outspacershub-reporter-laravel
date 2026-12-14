@@ -23,6 +23,12 @@ class ReportBuilder
     /** Keeps the package list well under the Hub's 1 MB response cap. */
     private const PACKAGE_BYTES = 800_000;
 
+    /**
+     * The Hub gives up on the report after 15 s. Once this much of it has gone to checks, the remaining
+     * checks are reported as not run, so the Hub still gets an answer.
+     */
+    public const TIME_BUDGET_SECONDS = 10.0;
+
     private Closure $clock;
 
     /** @param  Closure|null  $clock  seconds as a float; a seam for the time limit tests */
@@ -78,12 +84,15 @@ class ReportBuilder
         $limit = config('outspacershub.check_timeout_seconds', 5);
         $limit = is_numeric($limit) && $limit > 0 ? (float) $limit : 5.0;
 
+        $started = ($this->clock)();
         $checks = [];
         foreach ($this->registry->all() as $key => $entry) {
             if (count($checks) >= self::LIMITS['checks']) {
                 break;
             }
-            $check = $this->run($key, $entry['check'], $entry['label'], $limit);
+            $check = ($this->clock)() - $started >= self::TIME_BUDGET_SECONDS
+                ? $this->format($key, CheckResult::failed('Not run: report time budget used'), $entry['label'])
+                : $this->run($key, $entry['check'], $entry['label'], $limit);
             if ($check !== null) {
                 $checks[] = $check;
             }
@@ -117,6 +126,12 @@ class ReportBuilder
             $result = CheckResult::failed(sprintf('Took %.1f s (limit %s s)', $elapsed, Text::number($limit)));
         }
 
+        return $this->format($key, $result, $label);
+    }
+
+    /** The result as the protocol's check object, cut to the Hub's limits. */
+    private function format(string $key, CheckResult $result, ?string $label): array
+    {
         $out = ['key' => $key];
         $label ??= $result->label;
         if ($label !== null && $label !== '') {

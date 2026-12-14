@@ -2,11 +2,14 @@
 
 namespace Outspacers\HubReporter\Checks;
 
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Outspacers\HubReporter\Check;
 use Outspacers\HubReporter\CheckResult;
 use Outspacers\HubReporter\Support\Text;
 use Spatie\Backup\Config\Config as SpatieConfig;
 use Spatie\Backup\Tasks\Monitor\BackupDestinationStatusFactory;
+use Throwable;
 
 /**
  * The newest backup of spatie/laravel-backup on each monitored destination, and spatie's own health
@@ -15,6 +18,10 @@ use Spatie\Backup\Tasks\Monitor\BackupDestinationStatusFactory;
  */
 class BackupCheck implements Check
 {
+    public const CACHE_KEY = 'outspacershub:backup:state';
+
+    private const CACHE_SECONDS = 600;
+
     public function __construct(private ?bool $installed = null) {}
 
     public function run(): ?CheckResult
@@ -24,6 +31,45 @@ class BackupCheck implements Check
             return null;
         }
 
+        // Listing a remote backup disk is slow, so the listing is kept 10 minutes; the age is still
+        // computed against now. A failing cache store falls back to listing directly.
+        try {
+            $state = Cache::remember(self::CACHE_KEY, self::CACHE_SECONDS, fn () => $this->inspect());
+        } catch (Throwable) {
+            $state = $this->inspect();
+        }
+        if ($state === null) {
+            return null;
+        }
+        if ($state['stalest'] === null) {
+            return CheckResult::failed('No backup found');
+        }
+
+        $stalest = Carbon::createFromTimestamp($state['stalest']);
+        $healthy = $state['healthy'];
+        $age = max(0, now()->getTimestamp() - $stalest->getTimestamp());
+        $summary = 'Newest backup '.Text::age($age).' old';
+        if (! $healthy) {
+            $summary .= '; the backup health check reports a problem';
+        }
+        $metrics = ['age_hours' => round($age / 3600, 1)];
+
+        if ($age > 3600 * (int) config('outspacershub.backup.failed_after_hours', 50)) {
+            return CheckResult::failed($summary, $metrics, measuredAt: $stalest);
+        }
+        if (! $healthy || $age > 3600 * (int) config('outspacershub.backup.warning_after_hours', 26)) {
+            return CheckResult::warning($summary, $metrics, measuredAt: $stalest);
+        }
+
+        return CheckResult::ok($summary, $metrics, measuredAt: $stalest);
+    }
+
+    /**
+     * @return array{stalest: ?int, healthy: bool}|null the oldest of the destinations' newest backups
+     *                                                  (null when one has none), and spatie's health; null without monitored backups
+     */
+    private function inspect(): ?array
+    {
         // v9 and later take a typed config object, v8 the plain config array.
         $monitored = class_exists(SpatieConfig::class)
             ? app(SpatieConfig::class)->monitoredBackups
@@ -44,30 +90,10 @@ class BackupCheck implements Check
 
                 continue;
             }
-            $date = $newest->date();
-            if ($stalest === null || $date->lessThan($stalest)) {
-                $stalest = $date;
-            }
+            $time = $newest->date()->getTimestamp();
+            $stalest = $stalest === null ? $time : min($stalest, $time);
         }
 
-        if ($missing || $stalest === null) {
-            return CheckResult::failed('No backup found');
-        }
-
-        $age = max(0, now()->getTimestamp() - $stalest->getTimestamp());
-        $summary = 'Newest backup '.Text::age($age).' old';
-        if (! $healthy) {
-            $summary .= '; the backup health check reports a problem';
-        }
-        $metrics = ['age_hours' => round($age / 3600, 1)];
-
-        if ($age > 3600 * (int) config('outspacershub.backup.failed_after_hours', 50)) {
-            return CheckResult::failed($summary, $metrics, measuredAt: $stalest);
-        }
-        if (! $healthy || $age > 3600 * (int) config('outspacershub.backup.warning_after_hours', 26)) {
-            return CheckResult::warning($summary, $metrics, measuredAt: $stalest);
-        }
-
-        return CheckResult::ok($summary, $metrics, measuredAt: $stalest);
+        return ['stalest' => $missing ? null : $stalest, 'healthy' => $healthy];
     }
 }

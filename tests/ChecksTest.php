@@ -1,8 +1,10 @@
 <?php
 
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
 use Outspacers\HubReporter\CheckResult;
 use Outspacers\HubReporter\Checks\BackupCheck;
 use Outspacers\HubReporter\Checks\DatabaseCheck;
@@ -11,7 +13,6 @@ use Outspacers\HubReporter\Checks\DiskCheck;
 use Outspacers\HubReporter\Checks\QueueCheck;
 use Outspacers\HubReporter\Checks\SchedulerCheck;
 use Outspacers\HubReporter\HubReporterServiceProvider;
-use Illuminate\Support\Str;
 use Outspacers\HubReporter\Tests\TestCase;
 
 it('reports the database ok with its latency', function () {
@@ -100,10 +101,10 @@ function useDatabaseQueue(): void
     });
 }
 
-function waitingJob(int $minutesAgo, bool $reserved = false): void
+function waitingJob(int $minutesAgo, bool $reserved = false, string $queue = 'default'): void
 {
     $at = now()->subMinutes($minutesAgo)->getTimestamp();
-    DB::table('jobs')->insert(['queue' => 'default', 'payload' => '{}', 'attempts' => 0, 'reserved_at' => $reserved ? $at : null, 'available_at' => $at, 'created_at' => $at]);
+    DB::table('jobs')->insert(['queue' => $queue, 'payload' => '{}', 'attempts' => 0, 'reserved_at' => $reserved ? $at : null, 'available_at' => $at, 'created_at' => $at]);
 }
 
 function failedJob(int $hoursAgo): void
@@ -153,6 +154,62 @@ it('warns about a job waiting over 15 min and fails one waiting over 60 min', fu
         ->and($result->summary)->toBe('No failed jobs in 24 h, oldest waiting job 1 h 1 min');
 });
 
+it('counts only the jobs on the connection\'s default queue', function () {
+    $this->freezeTime();
+    useDatabaseQueue();
+    config(['queue.connections.database.queue' => 'main']);
+    waitingJob(3, queue: 'main');
+    waitingJob(90, queue: 'mail');
+
+    $result = (new QueueCheck)->run();
+
+    expect($result->status)->toBe(CheckResult::OK)
+        ->and($result->summary)->toBe('No failed jobs in 24 h, oldest waiting job 3 min')
+        ->and($result->metrics['waiting_jobs'])->toBe(1);
+});
+
+it('reads at most 1000 failed jobs and says so', function () {
+    $this->freezeTime();
+    useDatabaseQueue();
+    $rows = [];
+    foreach (range(1, QueueCheck::FAILED_JOBS_CAP + 5) as $i) {
+        $rows[] = ['uuid' => (string) Str::uuid(), 'connection' => 'database', 'queue' => 'default', 'payload' => '{}', 'exception' => '', 'failed_at' => now()->subMinutes($i)];
+    }
+    foreach (array_chunk($rows, 100) as $chunk) {
+        DB::table('failed_jobs')->insert($chunk);
+    }
+
+    $result = (new QueueCheck)->run();
+
+    expect($result->status)->toBe(CheckResult::WARNING)
+        ->and($result->summary)->toBe('1000+ failed jobs in 24 h, no jobs waiting')
+        ->and($result->metrics['failed_jobs_24h'])->toBe(1000);
+});
+
+it('leaves failed jobs out for a failer that can only list them all', function () {
+    $this->freezeTime();
+    useDatabaseQueue();
+    config(['queue.failed' => ['driver' => 'file', 'path' => storage_path('framework/cache/failed-jobs.json')]]);
+    app()->forgetInstance('queue.failer');
+    waitingJob(16);
+
+    $result = (new QueueCheck)->run();
+
+    expect($result->status)->toBe(CheckResult::WARNING)
+        ->and($result->summary)->toBe('Oldest waiting job 16 min')
+        ->and($result->metrics)->toBe(['waiting_jobs' => 1, 'oldest_waiting_seconds' => 960]);
+});
+
+it('skips the queue check when nothing can be measured', function () {
+    config([
+        'queue.default' => 'sqs',
+        'queue.connections.sqs' => ['driver' => 'sqs'],
+        'queue.failed' => ['driver' => 'dynamodb'],
+    ]);
+
+    expect((new QueueCheck)->run())->toBeNull();
+});
+
 it('skips the backup check when spatie/laravel-backup is absent', function () {
     expect((new BackupCheck(installed: false))->run())->toBeNull();
 });
@@ -171,6 +228,7 @@ it('reports the age of the newest spatie backup', function () {
     $backupAt = function (int $hoursAgo) use ($root) {
         @mkdir("{$root}/site", 0777, true);
         array_map('unlink', glob("{$root}/site/*.zip"));
+        Cache::forget(BackupCheck::CACHE_KEY);
         touch("{$root}/site/".now()->subHours($hoursAgo)->format('Y-m-d-H-i-s').'.zip');
     };
 
@@ -220,6 +278,58 @@ it('warns when spatie\'s own health checks find a problem', function () {
 
     expect($result->status)->toBe(CheckResult::WARNING)
         ->and($result->summary)->toBe('Newest backup 25 h old; the backup health check reports a problem');
+});
+
+/** A spatie backup set-up on a temporary local disk; returns its root. */
+function spatieBackups(array $healthChecks = []): string
+{
+    $root = sys_get_temp_dir().'/outspacershub-backup-'.bin2hex(random_bytes(4));
+    config(['filesystems.disks.backups' => ['driver' => 'local', 'root' => $root]]);
+    app()->register(Spatie\Backup\BackupServiceProvider::class);
+    config(['backup.monitor_backups' => [['name' => 'site', 'disks' => ['backups'], 'health_checks' => $healthChecks]]]);
+    @mkdir("{$root}/site", 0777, true);
+
+    return $root;
+}
+
+function removeBackups(string $root): void
+{
+    array_map('unlink', glob("{$root}/site/*") ?: []);
+    @rmdir("{$root}/site");
+    @rmdir($root);
+}
+
+it('lists the backups at most every 10 minutes', function () {
+    $this->freezeTime();
+    $root = spatieBackups();
+    $file = "{$root}/site/".now()->subHours(3)->format('Y-m-d-H-i-s').'.zip';
+    touch($file);
+
+    try {
+        expect((new BackupCheck)->run()->summary)->toBe('Newest backup 3 h old');
+
+        unlink($file);
+        $this->travel(5)->minutes();
+        expect((new BackupCheck)->run()->summary)->toBe('Newest backup 3 h 5 min old');
+
+        $this->travel(6)->minutes();
+        expect((new BackupCheck)->run()->summary)->toBe('No backup found');
+    } finally {
+        removeBackups($root);
+    }
+});
+
+it('lists the backups directly when the cache fails', function () {
+    $this->freezeTime();
+    $root = spatieBackups();
+    touch("{$root}/site/".now()->subHours(2)->format('Y-m-d-H-i-s').'.zip');
+    Cache::shouldReceive('remember')->andThrow(new RuntimeException('redis down'));
+
+    try {
+        expect((new BackupCheck)->run()->summary)->toBe('Newest backup 2 h old');
+    } finally {
+        removeBackups($root);
+    }
 });
 
 it('reports disk space against the 10% and 5% thresholds', function () {

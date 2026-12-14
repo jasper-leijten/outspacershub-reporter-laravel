@@ -10,13 +10,15 @@ use Outspacers\HubReporter\CheckResult;
 use Outspacers\HubReporter\Support\Text;
 
 /**
- * Failed jobs in the last 24 h and the oldest job waiting on the default queue connection. The
- * oldest waiting job is known for the database and redis drivers; other drivers report failed jobs
- * only. Skipped when the queue runs jobs in the request (sync and similar drivers).
+ * Failed jobs in the last 24 h (database failers) and the oldest job waiting on the default queue of
+ * the default connection (database and redis drivers). Whatever can't be measured is left out; the
+ * check is skipped when nothing can, or when the queue runs jobs in the request (sync and similar).
  */
 class QueueCheck implements Check
 {
     private const IN_PROCESS = ['sync', 'null', 'deferred', 'background'];
+
+    public const FAILED_JOBS_CAP = 1000;
 
     public function run(): ?CheckResult
     {
@@ -32,13 +34,22 @@ class QueueCheck implements Check
             'redis' => $this->waitingInRedis($connection),
             default => null,
         };
+        if ($failed === null && $waiting === null) {
+            return null;
+        }
 
-        $parts = [match ($failed) {
-            0 => 'No failed jobs in 24 h',
-            1 => '1 failed job in 24 h',
-            default => "{$failed} failed jobs in 24 h",
-        }];
-        $metrics = ['failed_jobs_24h' => $failed];
+        $parts = [];
+        $metrics = [];
+        if ($failed !== null) {
+            [$count, $capped] = $failed;
+            $parts[] = match (true) {
+                $capped => "{$count}+ failed jobs in 24 h",
+                $count === 0 => 'no failed jobs in 24 h',
+                $count === 1 => '1 failed job in 24 h',
+                default => "{$count} failed jobs in 24 h",
+            };
+            $metrics['failed_jobs_24h'] = $count;
+        }
         $oldest = null;
         if ($waiting !== null) {
             [$count, $oldest] = $waiting;
@@ -50,12 +61,12 @@ class QueueCheck implements Check
                 $parts[] = 'oldest waiting job '.Text::age($oldest);
             }
         }
-        $summary = implode(', ', $parts);
+        $summary = ucfirst(implode(', ', $parts));
 
         if ($oldest !== null && $oldest > 60 * (int) config('outspacershub.queue.failed_oldest_minutes', 60)) {
             return CheckResult::failed($summary, $metrics);
         }
-        if ($failed >= (int) config('outspacershub.queue.warning_failed_jobs', 1)
+        if (($failed !== null && $failed[0] >= (int) config('outspacershub.queue.warning_failed_jobs', 1))
             || ($oldest !== null && $oldest > 60 * (int) config('outspacershub.queue.warning_oldest_minutes', 15))) {
             return CheckResult::warning($summary, $metrics);
         }
@@ -63,37 +74,42 @@ class QueueCheck implements Check
         return CheckResult::ok($summary, $metrics);
     }
 
-    private function failedInLastDay(): int
+    /**
+     * Failed jobs in the last 24 h, for the database failers only: other providers (file, dynamodb)
+     * can only list every failed job with its payload, so they are left unmeasured. Only the newest
+     * FAILED_JOBS_CAP rows are read, by primary key, because failed_at has no index.
+     *
+     * @return array{0: int, 1: bool}|null the count and whether it hit the cap; null when unknown
+     */
+    private function failedInLastDay(): ?array
     {
-        $since = now()->subDay();
         $driver = config('queue.failed.driver');
-
         if ($driver === null || $driver === 'null') {
-            return 0;
+            return [0, false];
         }
-        if (in_array($driver, ['database', 'database-uuids'], true)) {
-            return DB::connection(config('queue.failed.database'))
-                ->table(config('queue.failed.table', 'failed_jobs'))
-                ->where('failed_at', '>=', $since)
-                ->count();
+        if (! in_array($driver, ['database', 'database-uuids'], true)) {
+            return null;
         }
 
-        // file, dynamodb and custom providers: count what they list.
-        return collect(app('queue.failer')->all())
-            ->filter(function ($job) use ($since) {
-                $at = data_get($job, 'failed_at');
+        $since = now()->subDay()->getTimestamp();
+        $recent = DB::connection(config('queue.failed.database'))
+            ->table(config('queue.failed.table', 'failed_jobs'))
+            ->orderByDesc('id')
+            ->limit(self::FAILED_JOBS_CAP)
+            ->pluck('failed_at');
+        $count = $recent->filter(fn ($at) => ($time = strtotime((string) $at)) !== false && $time >= $since)->count();
 
-                return is_string($at) && ($time = strtotime($at)) !== false && $time >= $since->getTimestamp();
-            })
-            ->count();
+        return [$count, $count >= self::FAILED_JOBS_CAP];
     }
 
     /** @return array{0: int, 1: ?int} the number of waiting jobs and the oldest one's age in seconds */
     private function waitingInDatabase(string $connection): array
     {
         $now = now()->getTimestamp();
+        // On the connection's default queue, so the queries can use the index on `queue`.
         $query = DB::connection(config("queue.connections.{$connection}.connection"))
             ->table(config("queue.connections.{$connection}.table", 'jobs'))
+            ->where('queue', config("queue.connections.{$connection}.queue", 'default'))
             ->whereNull('reserved_at')
             ->where('available_at', '<=', $now);
 

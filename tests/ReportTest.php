@@ -135,6 +135,23 @@ it('reports at most 5000 packages', function () {
         ->and($list[4999])->toBe(['vendor/package-5000', '1.0.5000']);
 });
 
+it('keeps the package list within 800 KB so the report stays under the Hub\'s 1 MB cap', function () {
+    $lock = tempnam(sys_get_temp_dir(), 'lock');
+    // 200-character names: 213 bytes each by the builder's count, so 3755 fit in 800,000 bytes.
+    $packages = array_map(fn ($i) => ['name' => sprintf('vendor/%s-%05d', str_repeat('p', 187), $i), 'version' => '1.0.0'], range(1, 4500));
+    file_put_contents($lock, json_encode(['packages' => $packages, 'packages-dev' => []]));
+    app()->instance(ComposerLock::class, new ComposerLock($lock));
+
+    try {
+        $response = fetchReport(packages: true);
+    } finally {
+        unlink($lock);
+    }
+
+    expect($response->json('packages.ecosystems.Packagist'))->toHaveCount(3755)
+        ->and(strlen($response->getContent()))->toBeLessThan(1024 * 1024);
+});
+
 it('answers an empty 500 when the report cannot be built', function () {
     $this->mock(ReportBuilder::class)->shouldReceive('build')->andThrow(new RuntimeException('pgsql://app:'.TestCase::DB_PASSWORD.'@db'));
 

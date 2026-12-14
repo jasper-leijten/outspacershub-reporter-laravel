@@ -57,12 +57,21 @@ configured `path`, e.g. `/shop/outspacershub/report`.
 | `disk` | free space on the disk holding `storage/` | under 10% | under 5% |
 | `debug_mode` | `APP_DEBUG` in production | | on |
 
-The oldest waiting job is known for the `database` and `redis` queue drivers (the default queue of
-the default connection); other drivers report failed jobs only.
+The queue check looks at the default queue of the default connection. The oldest waiting job is
+known for the `database` and `redis` drivers. With `redis` its age counts from when the job was first
+pushed, so a job released back for a retry looks older than its wait. Failed jobs are counted for the
+`database` and `database-uuids` failers, from the newest 1,000 rows (shown as "1000+" when that many
+failed in 24 h). Other failers would have to load every failed job, so they are left out.
 
 Each check has a time limit (`check_timeout_seconds`, default 5). PHP cannot interrupt a running check,
-so a check that takes longer reports `failed` once it returns. A check that throws reports `failed`
-with "Check threw an error", never the exception's text; the other checks still run.
+so a check that takes longer reports `failed` once it returns. The Hub waits 15 s for the report, so
+once 10 s have gone to checks, the remaining ones report `failed` "Not run: report time budget used".
+An unreachable database host can hang until PHP's connect timeout; set a short one on the connection,
+e.g. `'options' => [PDO::ATTR_TIMEOUT => 3]` in `config/database.php`. A check that throws reports
+`failed` with "Check threw an error", never the exception's text; the other checks still run.
+
+The backup check lists the backup disks at most every 10 minutes (cached); the age is always
+computed against now.
 
 ### Your own checks
 
@@ -81,7 +90,9 @@ HubReporter::check('scan_import', function () {
 }, 'DOCX scan import');
 ```
 
-- The key matches `^[a-z][a-z0-9_]{0,39}$`; using a built-in key replaces that check.
+- The key matches `^[a-z][a-z0-9_]{0,39}$`; using a built-in key replaces that check. Any other key
+  throws an `InvalidArgumentException` at registration, so the app fails to boot: use literal keys,
+  never ones built from data.
 - The check is a closure, a class implementing `Outspacers\HubReporter\Check` or its class name.
   Return `null` to leave the check out.
 - `CheckResult::ok|warning|failed($summary, $metrics = [], $label = null, $measuredAt = null)`.
@@ -96,7 +107,8 @@ HubReporter::check('scan_import', function () {
 - A timestamp more than 300 s from the app's clock is rejected, and so is a nonce already seen in that
   window. Only a correctly signed request records its nonce.
 - Every rejection is a 401 with an empty body. Without a secret the route answers 404, as if it did
-  not exist. If the cache store fails, the route answers an empty 503 rather than an error page.
+  not exist. If the cache store fails, the route answers an empty 503, and if the report itself cannot
+  be built, an empty 500: never an error page, which in debug mode could show configuration.
 - The report is read-only and sent with `Cache-Control: no-store`.
 
 ## License

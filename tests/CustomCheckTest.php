@@ -130,3 +130,40 @@ it('takes the time limit from the config', function () {
 
     expect(reportCheck(fetchReport()->json(), 'slow')['summary'])->toBe('Took 3.0 s (limit 2.5 s)');
 });
+
+it('reports the remaining checks as not run once 10 s of the report have passed', function () {
+    $now = 0.0;
+    app()->instance(ReportBuilder::class, new ReportBuilder(app(CheckRegistry::class), clock: function () use (&$now) {
+        return $now;
+    }));
+    $ran = [];
+    HubReporter::check('first', function () use (&$now, &$ran) {
+        $ran[] = 'first';
+        $now += 4.5;
+
+        return CheckResult::ok('Fine');
+    });
+    HubReporter::check('second', function () use (&$now, &$ran) {
+        $ran[] = 'second';
+        $now += 4.5;
+
+        return CheckResult::ok('Fine');
+    });
+    HubReporter::check('third', function () use (&$now, &$ran) {
+        $ran[] = 'third';
+        $now += 1.5;
+
+        return CheckResult::ok('Fine');
+    });
+    HubReporter::check('fourth', function () use (&$ran) {
+        $ran[] = 'fourth';
+
+        return CheckResult::ok('Fine');
+    }, 'Fourth check');
+
+    $report = fetchReport()->assertOk()->json();
+
+    expect($ran)->toBe(['first', 'second', 'third'])
+        ->and(reportCheck($report, 'third')['status'])->toBe('ok')
+        ->and(reportCheck($report, 'fourth'))->toBe(['key' => 'fourth', 'label' => 'Fourth check', 'status' => 'failed', 'summary' => 'Not run: report time budget used']);
+});
