@@ -5,7 +5,9 @@ return [
     // The Monitoring credential from OutspacersHub. Without it the report route answers 404.
     'secret' => env('OUTSPACERSHUB_SECRET'),
 
-    // Must match the site's report path in OutspacersHub.
+    // The route's path within the app. The Hub's Report path must equal the path the request arrives
+    // at: for an app served from a subdirectory (https://example.com/shop), that is the subdirectory
+    // plus this value, e.g. /shop/outspacershub/report.
     'path' => '/outspacershub/report',
 
     // A check that takes longer is reported as failed.

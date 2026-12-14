@@ -5,26 +5,8 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\ServiceProvider;
 use Outspacers\HubReporter\Http\VerifySignature;
-use Outspacers\HubReporter\Signature;
-use Outspacers\HubReporter\Tests\TestCase;
 
-const REPORT = '/outspacershub/report';
-
-/** Headers the Hub would send for a GET of $pathAndQuery. */
-function signed(string $pathAndQuery, array $overrides = [], string $secret = TestCase::SECRET): array
-{
-    $timestamp = $overrides['timestamp'] ?? (string) now()->getTimestamp();
-    $nonce = $overrides['nonce'] ?? bin2hex(random_bytes(16));
-    $signature = Signature::sign($secret, Signature::canonical('GET', $overrides['signed_path'] ?? $pathAndQuery, $timestamp, $nonce, ''));
-
-    return [
-        'X-OH-Timestamp' => $timestamp,
-        'X-OH-Nonce' => $nonce,
-        'X-OH-Signature' => $signature,
-    ];
-}
-
-it('answers a signed request with the protocol-1 shell report', function () {
+it('answers a signed request with a protocol-1 report', function () {
     $response = $this->get(REPORT, signed(REPORT));
 
     $response->assertOk();
@@ -37,7 +19,7 @@ it('answers a signed request with the protocol-1 shell report', function () {
         ->and(array_keys($report['versions']))->toBe(['php', 'laravel'])
         ->and($report['versions']['php'])->toBe(PHP_VERSION)
         ->and($report['generated_at'])->toMatch('/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$/')
-        ->and($report['checks'])->toBe([]);
+        ->and(array_is_list($report['checks']))->toBeTrue();
 });
 
 it('answers 404 without a secret', function (?string $secret) {
@@ -50,6 +32,7 @@ it('answers 404 without a secret', function (?string $secret) {
 })->with([null, '']);
 
 it('answers 401 with an empty body for a bad signature, a timestamp 301 s off, or a replayed nonce', function () {
+    $this->freezeTime();
     $now = now()->getTimestamp();
     $rejected = function (array $headers) {
         $response = $this->get(REPORT, $headers);
@@ -67,6 +50,7 @@ it('answers 401 with an empty body for a bad signature, a timestamp 301 s off, o
 });
 
 it('accepts a timestamp exactly 300 s off', function () {
+    $this->freezeTime();
     $now = now()->getTimestamp();
 
     $this->get(REPORT, signed(REPORT, ['timestamp' => (string) ($now - 300)]))->assertOk();
@@ -129,6 +113,29 @@ it('keeps a nonce for the whole 600 s a request can be valid', function () {
     $this->get(REPORT, $headers)->assertUnauthorized();
 });
 
+it('answers an empty 503 when the nonce store fails', function () {
+    Cache::shouldReceive('add')->andThrow(new RuntimeException('Connection refused [tcp://redis-user:redis-pass@10.0.0.5:6379]'));
+
+    $response = $this->get(REPORT, signed(REPORT));
+
+    $response->assertStatus(503);
+    expect($response->getContent())->toBe('')
+        ->and($response->headers->get('Cache-Control'))->toContain('no-store');
+});
+
+it('verifies the signature over the base path of an app served from a subdirectory', function () {
+    $server = ['SCRIPT_NAME' => '/sub/index.php', 'SCRIPT_FILENAME' => '/var/www/sub/index.php', 'PHP_SELF' => '/sub/index.php'];
+    $headers = fn (array $signed) => collect($signed)->mapWithKeys(fn ($v, $k) => ['HTTP_'.strtoupper(str_replace('-', '_', $k)) => $v])->all();
+    $url = 'http://localhost/sub'.REPORT.'?packages=1';
+
+    $response = $this->call('GET', $url, [], [], [], array_merge($server, $headers(signed('/sub'.REPORT.'?packages=1'))));
+    $response->assertOk();
+    expect($response->json('protocol'))->toBe(1);
+
+    // Signed over the route path alone (without /sub) it does not verify.
+    $this->call('GET', $url, [], [], [], array_merge($server, $headers(signed(REPORT.'?packages=1'))))->assertUnauthorized();
+});
+
 it('runs without session or CSRF middleware', function () {
     $route = Route::getRoutes()->getByName('outspacershub.report');
 
@@ -151,6 +158,7 @@ it('publishes the config under the outspacershub-config tag', function () {
 });
 
 it('writes a scheduler heartbeat every minute', function () {
+    $this->freezeTime();
     $events = collect(app(Schedule::class)->events())
         ->filter(fn ($event) => $event->description === 'outspacershub:scheduler-heartbeat');
 

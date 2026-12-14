@@ -1,0 +1,104 @@
+# outspacers/hub-reporter
+
+A signed report endpoint that lets OutspacersHub monitor a Laravel (or Statamic) app. The Hub polls
+`GET /outspacershub/report` every few minutes; the app answers with its versions, a few health checks
+and, once a day, its installed packages. The report never contains secrets, environment values or
+error text.
+
+Requires PHP 8.2+ and Laravel 11+.
+
+## Install
+
+The package is not on Packagist. Add this repository to the app's `composer.json`, then require it:
+
+```sh
+composer config repositories.outspacershub-reporter vcs https://github.com/jasper-leijten/outspacershub-reporter-laravel
+composer require outspacers/hub-reporter:^1.0
+```
+
+Put the Monitoring secret you set for the site in OutspacersHub in `.env`:
+
+```dotenv
+OUTSPACERSHUB_SECRET=...
+```
+
+Without it the report route answers 404. The route registers itself, outside the `web` middleware
+group, so it has no session, cookies or CSRF.
+
+To change the thresholds or the path, publish the config to `config/outspacershub.php`:
+
+```sh
+php artisan vendor:publish --tag=outspacershub-config
+```
+
+### App in a subdirectory
+
+The signature covers the path the request arrives at. For an app served from a subdirectory
+(`https://example.com/shop`), set the site's Report path in OutspacersHub to the subdirectory plus the
+configured `path`, e.g. `/shop/outspacershub/report`.
+
+## Requirements on the app
+
+- **The scheduler must run every minute** (`* * * * * php artisan schedule:run`). The package adds a
+  task that writes a heartbeat to the cache each minute; the `scheduler` check reads it.
+- **A shared, persistent cache store.** The nonces (replay protection) and the scheduler heartbeat live
+  in the default cache store. With the `array` driver neither survives the request: replays are not
+  caught and the scheduler always reports "has not run". Use `file`, `database`, `redis` or similar,
+  shared by the web server and the scheduler.
+
+## Checks
+
+| Key | What it looks at | Warning | Failed |
+|---|---|---|---|
+| `database` | `select 1` on the default connection, with its latency | | no answer |
+| `scheduler` | age of the scheduler heartbeat | after 5 min | after 15 min, or never ran |
+| `queue` | failed jobs in the last 24 h and the oldest waiting job; skipped for `sync` | any failed job in 24 h, or a waiting job older than 15 min | a waiting job older than 60 min |
+| `backup` | newest backup of [spatie/laravel-backup](https://github.com/spatie/laravel-backup) on each monitored disk, and spatie's own health checks; skipped without spatie | older than 26 h, or a spatie health check fails | older than 50 h, or no backup |
+| `disk` | free space on the disk holding `storage/` | under 10% | under 5% |
+| `debug_mode` | `APP_DEBUG` in production | | on |
+
+The oldest waiting job is known for the `database` and `redis` queue drivers (the default queue of
+the default connection); other drivers report failed jobs only.
+
+Each check has a time limit (`check_timeout_seconds`, default 5). PHP cannot interrupt a running check,
+so a check that takes longer reports `failed` once it returns. A check that throws reports `failed`
+with "Check threw an error", never the exception's text; the other checks still run.
+
+### Your own checks
+
+Register them in a service provider's `boot()`:
+
+```php
+use Outspacers\HubReporter\CheckResult;
+use Outspacers\HubReporter\HubReporter;
+
+HubReporter::check('scan_import', function () {
+    $last = cache('scan_import:last_success'); // a Carbon instance or null
+
+    return $last && $last->greaterThan(now()->subHours(26))
+        ? CheckResult::ok('Last import succeeded recently')
+        : CheckResult::failed('No successful import in 26 h');
+}, 'DOCX scan import');
+```
+
+- The key matches `^[a-z][a-z0-9_]{0,39}$`; using a built-in key replaces that check.
+- The check is a closure, a class implementing `Outspacers\HubReporter\Check` or its class name.
+  Return `null` to leave the check out.
+- `CheckResult::ok|warning|failed($summary, $metrics = [], $label = null, $measuredAt = null)`.
+  Summaries are cut to 200 characters and labels to 80; up to 10 numeric metrics are kept. Write
+  summaries that describe, never ones that echo configuration.
+- `HubReporter::version('app', '2.3.1')` adds a version to the report (15 at most).
+
+## Security model
+
+- The Hub signs each request with HMAC-SHA256 over the method, the path and query, a timestamp, a
+  nonce and the body hash, using the shared secret.
+- A timestamp more than 300 s from the app's clock is rejected, and so is a nonce already seen in that
+  window. Only a correctly signed request records its nonce.
+- Every rejection is a 401 with an empty body. Without a secret the route answers 404, as if it did
+  not exist. If the cache store fails, the route answers an empty 503 rather than an error page.
+- The report is read-only and sent with `Cache-Control: no-store`.
+
+## License
+
+MIT

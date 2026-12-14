@@ -1,0 +1,254 @@
+<?php
+
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Outspacers\HubReporter\CheckResult;
+use Outspacers\HubReporter\Checks\BackupCheck;
+use Outspacers\HubReporter\Checks\DatabaseCheck;
+use Outspacers\HubReporter\Checks\DebugModeCheck;
+use Outspacers\HubReporter\Checks\DiskCheck;
+use Outspacers\HubReporter\Checks\QueueCheck;
+use Outspacers\HubReporter\Checks\SchedulerCheck;
+use Outspacers\HubReporter\HubReporterServiceProvider;
+use Illuminate\Support\Str;
+use Outspacers\HubReporter\Tests\TestCase;
+
+it('reports the database ok with its latency', function () {
+    $result = (new DatabaseCheck)->run();
+
+    expect($result->status)->toBe(CheckResult::OK)
+        ->and($result->summary)->toMatch('/^SQLite answered in \d+ ms$/')
+        ->and($result->metrics)->toHaveKey('latency_ms')
+        ->and($result->metrics['latency_ms'])->toBeInt();
+});
+
+it('reports the database failed without its error text when it does not answer', function () {
+    config(['database.connections.broken' => ['driver' => 'sqlite', 'database' => '/nonexistent/secret-dir/db.sqlite', 'password' => TestCase::DB_PASSWORD]]);
+    config(['database.default' => 'broken']);
+
+    $result = (new DatabaseCheck)->run();
+
+    expect($result->status)->toBe(CheckResult::FAILED)
+        ->and($result->summary)->toBe('Database did not answer')
+        ->and($result->metrics)->toBe([]);
+});
+
+it('reports the scheduler from its heartbeat', function () {
+    $this->freezeTime();
+    $at = fn (int $secondsAgo) => cache()->forever(HubReporterServiceProvider::SCHEDULER_HEARTBEAT_KEY, now()->getTimestamp() - $secondsAgo);
+
+    $result = (new SchedulerCheck)->run();
+    expect($result->status)->toBe(CheckResult::FAILED)
+        ->and($result->summary)->toBe('Scheduler has not run');
+
+    $at(40);
+    $result = (new SchedulerCheck)->run();
+    expect($result->status)->toBe(CheckResult::OK)
+        ->and($result->summary)->toBe('Last run 40 s ago')
+        ->and($result->metrics)->toBe(['age_seconds' => 40])
+        ->and($result->measuredAt->getTimestamp())->toBe(now()->getTimestamp() - 40);
+
+    $at(300);
+    expect((new SchedulerCheck)->run()->status)->toBe(CheckResult::OK);
+
+    $at(6 * 60);
+    $result = (new SchedulerCheck)->run();
+    expect($result->status)->toBe(CheckResult::WARNING)
+        ->and($result->summary)->toBe('Last run 6 min ago');
+
+    $at(16 * 60);
+    $result = (new SchedulerCheck)->run();
+    expect($result->status)->toBe(CheckResult::FAILED)
+        ->and($result->summary)->toBe('Last run 16 min ago');
+
+    $at(3 * 3600);
+    expect((new SchedulerCheck)->run()->summary)->toBe('Last run 3 h ago');
+});
+
+it('skips the queue check for the sync driver', function () {
+    config(['queue.default' => 'sync']);
+
+    expect((new QueueCheck)->run())->toBeNull();
+});
+
+/** A database queue on the test connection, with the jobs and failed_jobs tables. */
+function useDatabaseQueue(): void
+{
+    config([
+        'queue.default' => 'database',
+        'queue.connections.database' => ['driver' => 'database', 'connection' => null, 'table' => 'jobs', 'queue' => 'default', 'retry_after' => 90],
+        'queue.failed' => ['driver' => 'database-uuids', 'database' => config('database.default'), 'table' => 'failed_jobs'],
+    ]);
+    Schema::create('jobs', function (Blueprint $table) {
+        $table->id();
+        $table->string('queue');
+        $table->longText('payload');
+        $table->unsignedTinyInteger('attempts');
+        $table->unsignedInteger('reserved_at')->nullable();
+        $table->unsignedInteger('available_at');
+        $table->unsignedInteger('created_at');
+    });
+    Schema::create('failed_jobs', function (Blueprint $table) {
+        $table->id();
+        $table->string('uuid')->unique();
+        $table->text('connection');
+        $table->text('queue');
+        $table->longText('payload');
+        $table->longText('exception');
+        $table->timestamp('failed_at')->useCurrent();
+    });
+}
+
+function waitingJob(int $minutesAgo, bool $reserved = false): void
+{
+    $at = now()->subMinutes($minutesAgo)->getTimestamp();
+    DB::table('jobs')->insert(['queue' => 'default', 'payload' => '{}', 'attempts' => 0, 'reserved_at' => $reserved ? $at : null, 'available_at' => $at, 'created_at' => $at]);
+}
+
+function failedJob(int $hoursAgo): void
+{
+    DB::table('failed_jobs')->insert(['uuid' => (string) Str::uuid(), 'connection' => 'database', 'queue' => 'default', 'payload' => '{}', 'exception' => 'PDOException: mysql://root:secret@db', 'failed_at' => now()->subHours($hoursAgo)]);
+}
+
+it('reports a database queue ok when nothing failed and nothing waits long', function () {
+    $this->freezeTime();
+    useDatabaseQueue();
+    failedJob(30);
+    waitingJob(2);
+    waitingJob(40, reserved: true);
+
+    $result = (new QueueCheck)->run();
+
+    expect($result->status)->toBe(CheckResult::OK)
+        ->and($result->summary)->toBe('No failed jobs in 24 h, oldest waiting job 2 min')
+        ->and($result->metrics)->toBe(['failed_jobs_24h' => 0, 'waiting_jobs' => 1, 'oldest_waiting_seconds' => 120]);
+});
+
+it('warns about a failed job in the last 24 h', function () {
+    $this->freezeTime();
+    useDatabaseQueue();
+    failedJob(2);
+
+    $result = (new QueueCheck)->run();
+
+    expect($result->status)->toBe(CheckResult::WARNING)
+        ->and($result->summary)->toBe('1 failed job in 24 h, no jobs waiting')
+        ->and($result->summary)->not->toContain('secret')
+        ->and($result->metrics)->toBe(['failed_jobs_24h' => 1, 'waiting_jobs' => 0]);
+});
+
+it('warns about a job waiting over 15 min and fails one waiting over 60 min', function () {
+    $this->freezeTime();
+    useDatabaseQueue();
+
+    waitingJob(16);
+    $result = (new QueueCheck)->run();
+    expect($result->status)->toBe(CheckResult::WARNING)
+        ->and($result->summary)->toBe('No failed jobs in 24 h, oldest waiting job 16 min');
+
+    waitingJob(61);
+    $result = (new QueueCheck)->run();
+    expect($result->status)->toBe(CheckResult::FAILED)
+        ->and($result->summary)->toBe('No failed jobs in 24 h, oldest waiting job 1 h 1 min');
+});
+
+it('skips the backup check when spatie/laravel-backup is absent', function () {
+    expect((new BackupCheck(installed: false))->run())->toBeNull();
+});
+
+it('skips the backup check when spatie/laravel-backup is not configured', function () {
+    expect(config('backup'))->toBeNull()
+        ->and((new BackupCheck)->run())->toBeNull();
+});
+
+it('reports the age of the newest spatie backup', function () {
+    $this->freezeTime();
+    $root = sys_get_temp_dir().'/outspacershub-backup-'.bin2hex(random_bytes(4));
+    config(['filesystems.disks.backups' => ['driver' => 'local', 'root' => $root]]);
+    $this->app->register(Spatie\Backup\BackupServiceProvider::class);
+    config(['backup.monitor_backups' => [['name' => 'site', 'disks' => ['backups'], 'health_checks' => []]]]);
+    $backupAt = function (int $hoursAgo) use ($root) {
+        @mkdir("{$root}/site", 0777, true);
+        array_map('unlink', glob("{$root}/site/*.zip"));
+        touch("{$root}/site/".now()->subHours($hoursAgo)->format('Y-m-d-H-i-s').'.zip');
+    };
+
+    try {
+        @mkdir("{$root}/site", 0777, true);
+        $result = (new BackupCheck)->run();
+        expect($result->status)->toBe(CheckResult::FAILED)
+            ->and($result->summary)->toBe('No backup found');
+
+        $backupAt(3);
+        $result = (new BackupCheck)->run();
+        expect($result->status)->toBe(CheckResult::OK)
+            ->and($result->summary)->toBe('Newest backup 3 h old')
+            ->and($result->metrics)->toBe(['age_hours' => 3.0])
+            ->and($result->measuredAt->getTimestamp())->toBe(now()->subHours(3)->getTimestamp());
+
+        $backupAt(27);
+        expect((new BackupCheck)->run()->status)->toBe(CheckResult::WARNING);
+
+        $backupAt(51);
+        expect((new BackupCheck)->run()->status)->toBe(CheckResult::FAILED);
+    } finally {
+        array_map('unlink', glob("{$root}/site/*") ?: []);
+        @rmdir("{$root}/site");
+        @rmdir($root);
+    }
+});
+
+it('warns when spatie\'s own health checks find a problem', function () {
+    $this->freezeTime();
+    $root = sys_get_temp_dir().'/outspacershub-backup-'.bin2hex(random_bytes(4));
+    config(['filesystems.disks.backups' => ['driver' => 'local', 'root' => $root]]);
+    $this->app->register(Spatie\Backup\BackupServiceProvider::class);
+    config(['backup.monitor_backups' => [['name' => 'site', 'disks' => ['backups'], 'health_checks' => [
+        Spatie\Backup\Tasks\Monitor\HealthChecks\MaximumAgeInDays::class => 1,
+    ]]]]);
+    @mkdir("{$root}/site", 0777, true);
+    touch("{$root}/site/".now()->subHours(25)->format('Y-m-d-H-i-s').'.zip');
+
+    try {
+        $result = (new BackupCheck)->run();
+    } finally {
+        array_map('unlink', glob("{$root}/site/*") ?: []);
+        @rmdir("{$root}/site");
+        @rmdir($root);
+    }
+
+    expect($result->status)->toBe(CheckResult::WARNING)
+        ->and($result->summary)->toBe('Newest backup 25 h old; the backup health check reports a problem');
+});
+
+it('reports disk space against the 10% and 5% thresholds', function () {
+    $gb = 1024 ** 3;
+
+    $ok = DiskCheck::fromFreeAndTotal(50 * $gb, 200 * $gb);
+    expect($ok->status)->toBe(CheckResult::OK)
+        ->and($ok->summary)->toBe('25% free (50 GB of 200 GB)')
+        ->and($ok->metrics)->toBe(['free_percent' => 25.0, 'free_bytes' => 50 * $gb, 'total_bytes' => 200 * $gb]);
+
+    expect(DiskCheck::fromFreeAndTotal(10 * $gb, 100 * $gb)->status)->toBe(CheckResult::OK)
+        ->and(DiskCheck::fromFreeAndTotal(9.9 * $gb, 100 * $gb)->status)->toBe(CheckResult::WARNING)
+        ->and(DiskCheck::fromFreeAndTotal(5 * $gb, 100 * $gb)->status)->toBe(CheckResult::WARNING)
+        ->and(DiskCheck::fromFreeAndTotal(4.9 * $gb, 100 * $gb)->status)->toBe(CheckResult::FAILED)
+        ->and(DiskCheck::fromFreeAndTotal(4.9 * $gb, 100 * $gb)->summary)->toBe('4.9% free (4.9 GB of 100 GB)');
+
+    expect((new DiskCheck)->run()->metrics)->toHaveKeys(['free_percent', 'free_bytes', 'total_bytes']);
+});
+
+it('fails debug mode on in production, and is ok otherwise', function (bool $debug, string $env, string $status, string $summary) {
+    config(['app.debug' => $debug]);
+    app()['env'] = $env;
+
+    $result = (new DebugModeCheck)->run();
+
+    expect($result->status)->toBe($status)
+        ->and($result->summary)->toBe($summary);
+})->with([
+    'on in production' => [true, 'production', CheckResult::FAILED, 'Debug mode is on in production'],
+    'off in production' => [false, 'production', CheckResult::OK, 'Debug mode is off'],
+    'on in local' => [true, 'local', CheckResult::OK, 'Debug mode is on, but this is not production'],
+]);

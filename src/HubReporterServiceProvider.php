@@ -13,9 +13,28 @@ class HubReporterServiceProvider extends ServiceProvider
 {
     public const SCHEDULER_HEARTBEAT_KEY = 'outspacershub:scheduler:last_run';
 
+    public const BUILT_IN_CHECKS = [
+        'database' => Checks\DatabaseCheck::class,
+        'scheduler' => Checks\SchedulerCheck::class,
+        'queue' => Checks\QueueCheck::class,
+        'backup' => Checks\BackupCheck::class,
+        'disk' => Checks\DiskCheck::class,
+        'debug_mode' => Checks\DebugModeCheck::class,
+    ];
+
     public function register(): void
     {
         $this->mergeConfigFrom(__DIR__.'/../config/outspacershub.php', 'outspacershub');
+
+        // The built-in checks come first, in this order; HubReporter::check() adds to or replaces them.
+        $this->app->singleton(CheckRegistry::class, function () {
+            $registry = new CheckRegistry;
+            foreach (self::BUILT_IN_CHECKS as $key => $check) {
+                $registry->register($key, $check);
+            }
+
+            return $registry;
+        });
     }
 
     public function boot(): void

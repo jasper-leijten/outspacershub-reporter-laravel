@@ -7,11 +7,12 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Outspacers\HubReporter\Signature;
 use Symfony\Component\HttpFoundation\Response;
+use Throwable;
 
 /**
  * Lets a request through only when it is signed with the configured secret, its timestamp is
  * within 300 s of now and its nonce is unused. Every rejection is a 401 with an empty body;
- * without a secret the route answers 404 as if it did not exist.
+ * without a secret the route answers 404 as if it did not exist, and when the nonce store fails, 503.
  */
 class VerifySignature
 {
@@ -51,8 +52,14 @@ class VerifySignature
         }
 
         // Recorded only after the signature verified, so nobody without the secret can fill the cache
-        // or burn the nonce of a request still on its way.
-        if (! Cache::add("outspacershub:nonce:{$nonce}", 1, self::NONCE_TTL_SECONDS)) {
+        // or burn the nonce of a request still on its way. A failing cache store (Redis down, say)
+        // answers an empty 503: rendering its exception could show connection details on a debug page.
+        try {
+            $fresh = Cache::add("outspacershub:nonce:{$nonce}", 1, self::NONCE_TTL_SECONDS);
+        } catch (Throwable) {
+            return self::empty(503);
+        }
+        if (! $fresh) {
             return self::empty(401);
         }
 
