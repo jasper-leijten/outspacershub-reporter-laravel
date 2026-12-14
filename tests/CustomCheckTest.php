@@ -165,5 +165,5 @@ it('reports the remaining checks as not run once 10 s of the report have passed'
 
     expect($ran)->toBe(['first', 'second', 'third'])
         ->and(reportCheck($report, 'third')['status'])->toBe('ok')
-        ->and(reportCheck($report, 'fourth'))->toBe(['key' => 'fourth', 'label' => 'Fourth check', 'status' => 'failed', 'summary' => 'Not run: report time budget used']);
+        ->and(reportCheck($report, 'fourth'))->toBe(['key' => 'fourth', 'label' => 'Fourth check', 'status' => 'warning', 'summary' => 'Not run: report time budget used']);
 });

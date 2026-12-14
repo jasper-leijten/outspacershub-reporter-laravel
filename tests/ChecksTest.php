@@ -39,10 +39,6 @@ it('reports the scheduler from its heartbeat', function () {
     $this->freezeTime();
     $at = fn (int $secondsAgo) => cache()->forever(HubReporterServiceProvider::SCHEDULER_HEARTBEAT_KEY, now()->getTimestamp() - $secondsAgo);
 
-    $result = (new SchedulerCheck)->run();
-    expect($result->status)->toBe(CheckResult::FAILED)
-        ->and($result->summary)->toBe('Scheduler has not run');
-
     $at(40);
     $result = (new SchedulerCheck)->run();
     expect($result->status)->toBe(CheckResult::OK)
@@ -65,6 +61,32 @@ it('reports the scheduler from its heartbeat', function () {
 
     $at(3 * 3600);
     expect((new SchedulerCheck)->run()->summary)->toBe('Last run 3 h ago');
+});
+
+it('warns while no scheduler heartbeat has been seen yet and fails after 15 min without one', function () {
+    $this->freezeTime();
+
+    $result = (new SchedulerCheck)->run();
+    expect($result->status)->toBe(CheckResult::WARNING)
+        ->and($result->summary)->toBe('No scheduler heartbeat yet')
+        ->and($result->metrics)->toBe([]);
+
+    $this->travel(14)->minutes();
+    expect((new SchedulerCheck)->run()->status)->toBe(CheckResult::WARNING);
+
+    $this->travel(61)->seconds();
+    $result = (new SchedulerCheck)->run();
+    expect($result->status)->toBe(CheckResult::FAILED)
+        ->and($result->summary)->toBe('Scheduler has not run');
+
+    // A heartbeat clears the marker, so a later missing heartbeat (e.g. cache:clear on deploy) warns first again.
+    cache()->forever(HubReporterServiceProvider::SCHEDULER_HEARTBEAT_KEY, now()->getTimestamp());
+    expect((new SchedulerCheck)->run()->status)->toBe(CheckResult::OK)
+        ->and(cache()->has(SchedulerCheck::FIRST_MISSING_KEY))->toBeFalse();
+
+    cache()->forget(HubReporterServiceProvider::SCHEDULER_HEARTBEAT_KEY);
+    $this->travel(1)->hours();
+    expect((new SchedulerCheck)->run()->summary)->toBe('No scheduler heartbeat yet');
 });
 
 it('skips the queue check for the sync driver', function () {

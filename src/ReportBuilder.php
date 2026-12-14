@@ -91,7 +91,7 @@ class ReportBuilder
                 break;
             }
             $check = ($this->clock)() - $started >= self::TIME_BUDGET_SECONDS
-                ? $this->format($key, CheckResult::failed('Not run: report time budget used'), $entry['label'])
+                ? $this->format($key, CheckResult::warning('Not run: report time budget used'), $entry['label'])
                 : $this->run($key, $entry['check'], $entry['label'], $limit);
             if ($check !== null) {
                 $checks[] = $check;

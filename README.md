@@ -22,7 +22,9 @@ Put the Monitoring secret you set for the site in OutspacersHub in `.env`:
 OUTSPACERSHUB_SECRET=...
 ```
 
-Without it the report route answers 404. The route registers itself, outside the `web` middleware
+If the app caches its config (`php artisan config:cache`, common on deploy), run `config:cache` again
+after adding it; until then the cached config has no secret. Without it the report route answers 404.
+The route registers itself, outside the `web` middleware
 group, so it has no session, cookies or CSRF.
 
 To change the thresholds or the path, publish the config to `config/outspacershub.php`:
@@ -40,10 +42,12 @@ configured `path`, e.g. `/shop/outspacershub/report`.
 ## Requirements on the app
 
 - **The scheduler must run every minute** (`* * * * * php artisan schedule:run`). The package adds a
-  task that writes a heartbeat to the cache each minute; the `scheduler` check reads it.
+  task that writes a heartbeat to the cache each minute; the `scheduler` check reads it. After the
+  cache is emptied (e.g. `cache:clear` on deploy) it reports `warning` "No scheduler heartbeat yet"
+  until the next run, and `failed` only when 15 min pass without one.
 - **A shared, persistent cache store.** The nonces (replay protection) and the scheduler heartbeat live
   in the default cache store. With the `array` driver neither survives the request: replays are not
-  caught and the scheduler always reports "has not run". Use `file`, `database`, `redis` or similar,
+  caught and the scheduler reports "has not run" once 15 min have passed without a heartbeat. Use `file`, `database`, `redis` or similar,
   shared by the web server and the scheduler.
 
 ## Checks
@@ -51,7 +55,7 @@ configured `path`, e.g. `/shop/outspacershub/report`.
 | Key | What it looks at | Warning | Failed |
 |---|---|---|---|
 | `database` | `select 1` on the default connection, with its latency | | no answer |
-| `scheduler` | age of the scheduler heartbeat | after 5 min | after 15 min, or never ran |
+| `scheduler` | age of the scheduler heartbeat | after 5 min, or no heartbeat seen yet | after 15 min, or no heartbeat for 15 min |
 | `queue` | failed jobs in the last 24 h and the oldest waiting job; skipped for `sync` | any failed job in 24 h, or a waiting job older than 15 min | a waiting job older than 60 min |
 | `backup` | newest backup of [spatie/laravel-backup](https://github.com/spatie/laravel-backup) on each monitored disk, and spatie's own health checks; skipped without spatie | older than 26 h, or a spatie health check fails | older than 50 h, or no backup |
 | `disk` | free space on the disk holding `storage/` | under 10% | under 5% |
@@ -65,7 +69,7 @@ failed in 24 h). Other failers would have to load every failed job, so they are 
 
 Each check has a time limit (`check_timeout_seconds`, default 5). PHP cannot interrupt a running check,
 so a check that takes longer reports `failed` once it returns. The Hub waits 15 s for the report, so
-once 10 s have gone to checks, the remaining ones report `failed` "Not run: report time budget used".
+once 10 s have gone to checks, the remaining ones report `warning` "Not run: report time budget used".
 An unreachable database host can hang until PHP's connect timeout; set a short one on the connection,
 e.g. `'options' => [PDO::ATTR_TIMEOUT => 3]` in `config/database.php`. A check that throws reports
 `failed` with "Check threw an error", never the exception's text; the other checks still run.
